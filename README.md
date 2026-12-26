@@ -60,12 +60,14 @@ flowchart LR
     subgraph External Services
         M[Monitored Service]
         T[Telegram Bot API]
+        H[Heartbeat Service]
     end
 
     U --> F
     F -->|REST API| B
     B -->|Read and write monitor data| D
-    W -->|Load monitors and save results| D
+    W -->|Save results in batches| D
+    W -->|Heartbeat| H
     W -->|HTTP check with retry| M
     W -->|Outage or recovery event| T
 
@@ -77,15 +79,28 @@ flowchart LR
     class F client
     class B,S,W backend
     class D database
-    class M,T external
+    class M,T,H external
 ```
 
-1. The backend runs one monitoring cycle when it starts, then schedules a cycle every minute.
+1. The backend loads monitors into memory and runs one monitoring cycle when it starts, then schedules a cycle every minute.
 2. Each cycle selects active monitors whose configured interval has elapsed.
 3. The endpoint is checked up to three times, with a 10-second pause between failed attempts.
 4. HTTP `2xx` and `3xx` responses are considered `UP`; failed requests and other status codes are `DOWN`.
 5. A transition to `DOWN` creates an incident. A transition back to `UP` resolves it.
-6. Telegram notifications are recorded so the same incident event is not sent twice.
+6. Telegram notifications are recorded so the same incident event is not sent twice. A failed notification is retried on the next check; recovery messages are retried for up to one hour.
+7. A manual check follows the same incident and notification rules, with a 1-second pause between failed attempts.
+
+## Database Usage
+
+The backend keeps monitors, open incidents, and recent results in memory, so a normal check does not touch the database. This lets a serverless database such as Neon suspend between writes and stay within its free compute allowance.
+
+- Check results are written in one batch every 30 minutes by default
+- Incidents and notification logs are written at the end of the cycle in which they happen
+- Reading from the API writes pending results first, so the dashboard is always current
+- If the database is down, checks and alerts continue and results are saved later. The heartbeat stops, so you are told about it
+- If the process is killed, results since the last write are lost
+
+Changes made directly in the database are picked up at the next scheduled write.
 
 ## Tech Stack
 
@@ -130,10 +145,19 @@ Copy `backend/.env.example` to `backend/.env` and set the values below.
 ```env
 PORT=5000
 DATABASE_URL=postgresql://USER:PASSWORD@localhost:5432/mini_cloud_monitoring
+DATABASE_SSL=
 FRONTEND_URL=http://localhost:3000
 TELEGRAM_BOT_TOKEN=your_bot_token
 TELEGRAM_CHAT_ID=your_chat_id
+DB_FLUSH_INTERVAL_MINUTES=30
+HEARTBEAT_URL=
 ```
+
+`DB_FLUSH_INTERVAL_MINUTES` sets how often check results are written to the database. See [Database Usage](#database-usage).
+
+`HEARTBEAT_URL` is optional. The backend requests it after every successful monitoring cycle, so a service such as [Healthchecks.io](https://healthchecks.io) can alert you when the whole server goes down. Use a 1-minute period and a 5-minute grace time. Treat the URL as a secret.
+
+`DATABASE_SSL` is optional and accepts `disable`, `no-verify` (encrypted, certificate not checked), or `verify` (encrypted, certificate checked). When empty, SSL is off for a local database and `no-verify` for any other host.
 
 `FRONTEND_URL` is required by the backend CORS configuration. Telegram values are needed to deliver outage and recovery notifications.
 
@@ -189,6 +213,23 @@ npm run build
 npm start
 ```
 
+## CI/CD
+
+GitHub Actions ([ci.yml](.github/workflows/ci.yml)) builds the backend, then lints and builds the frontend, on every push and pull request.
+
+When both pass on `main`, the deploy job publishes the finished build to `refs/deploy/backend`, then connects to the VPS over SSH and runs [deploy.sh](scripts/deploy.sh). The VPS downloads that build, restarts the PM2 process, waits for `/health/ready`, and restores the previous version if the check fails. If the process was stopped in PM2, the code is updated but not started.
+
+The deploy job is off until these are set in the GitHub repository:
+
+| Type | Name | Value |
+| --- | --- | --- |
+| Variable | `DEPLOY_ENABLED` | `true` |
+| Secret | `VPS_HOST`, `VPS_USER` | SSH address and user |
+| Secret | `VPS_SSH_KEY` | Private key used only for deploys |
+| Secret | `VPS_KNOWN_HOSTS` | The server's host key line from `ssh-keyscan` |
+
+On the server, [vps-entrypoint.sh](scripts/vps-entrypoint.sh) is set as the forced command for that key in `authorized_keys`, so the key can only deploy commits that are on `main`.
+
 ## API Reference
 
 Base URL: `http://localhost:5000`
@@ -196,6 +237,7 @@ Base URL: `http://localhost:5000`
 | Method | Endpoint | Description |
 | --- | --- | --- |
 | `GET` | `/health` | Check whether the API is running |
+| `GET` | `/health/ready` | Check whether monitoring is loaded and able to save results |
 | `GET` | `/api/monitors` | List all monitors |
 | `POST` | `/api/monitors` | Create a monitor |
 | `GET` | `/api/monitors/overview` | Get dashboard totals and current monitor status |

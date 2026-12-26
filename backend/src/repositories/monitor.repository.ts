@@ -85,18 +85,6 @@ export async function deleteMonitor(
     );
     return result.rows[0] ?? null;
 }
-export async function getActiveMonitors(): Promise<Monitor[]> {
-  const result = await pool.query<Monitor>(
-    `
-      SELECT *
-      FROM monitors
-      WHERE is_active = true
-      ORDER BY created_at ASC
-    `
-  );
-
-  return result.rows;
-}
 
 export async function getMonitorSummary(
   id: string,

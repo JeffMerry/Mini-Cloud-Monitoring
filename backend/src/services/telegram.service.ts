@@ -21,6 +21,7 @@ export async function sendTelegramMessage(
             chat_id: chatId,
             text: message,
         }),
+        signal: AbortSignal.timeout(10000),
     });
 
     if(!response.ok) {

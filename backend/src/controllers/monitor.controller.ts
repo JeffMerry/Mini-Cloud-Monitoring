@@ -1,11 +1,14 @@
 import type { Request,Response, NextFunction } from "express";
 import {getAllMonitors ,getMonitorById,createMonitor, updateMonitor,deleteMonitor, getMonitorSummary, getDashboardOverview} from "../repositories/monitor.repository.js";
-import { checkHttpEndpoint } from "../services/http-checker.service.js";
-import { createMonitorCheck, getMonitorChecks ,getLastMonitorCheck,getResponseTimeHistory} from "../repositories/monitor-check.repository.js";
+import { checkHttpEndpointWithRetry } from "../services/http-checker.service.js";
+import { recordCheckResult } from "../services/incident.service.js";
 import {
-  createIncident,
-  getOpenIncident,
-  resolveIncident,
+  flush,
+  forgetMonitor,
+  syncMonitor,
+} from "../services/monitor-state.service.js";
+import { getMonitorChecks, getResponseTimeHistory } from "../repositories/monitor-check.repository.js";
+import {
   getIncidentsByMonitor,
 } from "../repositories/incident.repository.js";
 
@@ -112,6 +115,7 @@ export async function createMonitorHandler(
       timeout_ms,
     });
 
+    syncMonitor(monitor);
 
     res.status(201).json(monitor);
   } catch (error) {
@@ -216,6 +220,8 @@ export async function updateMonitorHandler(
       });
     }
 
+    syncMonitor(monitor);
+
     res.status(200).json(monitor);
   } catch (error) {
     next(error);
@@ -237,6 +243,8 @@ export async function deleteMonitorHandler(
         message: "Monitor not found",
       });
     }
+
+    forgetMonitor(id);
 
     res.status(200).json({
       message: "Monitor deleted",
@@ -269,19 +277,23 @@ export async function checkMonitorHandler(
       });
     }
 
-    const result = await checkHttpEndpoint({
-      url: monitor.url,
-      method: monitor.method,
-      timeoutMs: monitor.timeout_ms,
-    });
+    const state = syncMonitor(monitor);
 
-    const check = await createMonitorCheck({
-      monitorId: monitor.id,
-      status: result.status,
-      statusCode: result.statusCode,
-      responseTimeMs: result.responseTimeMs,
-      errorMessage: result.errorMessage,
-    });
+    // Retry like the scheduler, but quickly because a caller is waiting.
+    const result = await checkHttpEndpointWithRetry(
+      {
+        url: monitor.url,
+        method: monitor.method,
+        timeoutMs: monitor.timeout_ms,
+        label: monitor.name,
+      },
+      3,
+      1000
+    );
+
+    const check = await recordCheckResult(state, result);
+
+    await flush();
 
     res.status(200).json({
       monitor: {

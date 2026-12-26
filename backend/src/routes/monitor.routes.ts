@@ -2,8 +2,19 @@ import { Router } from "express";
 import { getMonitors, getMonitor,createMonitorHandler, updateMonitorHandler,deleteMonitorHandler, checkMonitorHandler,
     getMonitorChecksHandler, getMonitorIncidentsHandler,getMonitorSummaryHandler,getResponseTimeHistoryHandler,getDashboardOverviewHandler
 } from "../controllers/monitor.controller.js";
+import { flush } from "../services/monitor-state.service.js";
 
 const router = Router();
+
+// Reading wakes the database anyway, so save pending results first. This keeps
+// the dashboard up to date.
+router.use(async (req, res, next) => {
+  if (req.method === "GET") {
+    await flush();
+  }
+
+  next();
+});
 
 router.get("/", getMonitors);
 router.get("/overview", getDashboardOverviewHandler);
